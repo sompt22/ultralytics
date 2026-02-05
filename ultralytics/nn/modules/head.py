@@ -20,7 +20,18 @@ from .conv import Conv, DWConv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init
 
-__all__ = "OBB", "Classify", "Detect", "Pose", "RTDETRDecoder", "Segment", "YOLOEDetect", "YOLOESegment", "v10Detect"
+__all__ = (
+    "OBB",
+    "Classify",
+    "Detect",
+    "Pose",
+    "RTDETRDecoder",
+    "Segment",
+    "YOLOEDetect",
+    "YOLOESegment",
+    "v10Detect",
+    "v10DetectReID",
+)
 
 
 class Detect(nn.Module):
@@ -1777,3 +1788,147 @@ class v10Detect(Detect):
     def fuse(self):
         """Remove the one2many head for inference optimization."""
         self.cv2 = self.cv3 = None
+
+
+class v10DetectReID(v10Detect):
+    """v10 Detection head with ReID head for multi-object tracking.
+
+    This class extends YOLOv10 detection head with a Re-Identification (ReID) branch for tracking,
+    similar to FairMOT architecture. It combines detection and appearance feature extraction in a
+    single network for efficient multi-object tracking.
+
+    Attributes:
+        end2end (bool): End-to-end detection mode.
+        max_det (int): Maximum number of detections.
+        cv3 (nn.ModuleList): Light classification head layers.
+        one2one_cv3 (nn.ModuleList): One-to-one classification head layers.
+        cv4 (nn.ModuleList): ReID feature extraction head layers.
+        one2one_cv4 (nn.ModuleList): One-to-one ReID head layers.
+        reid_dim (int): ReID feature dimension.
+
+    Methods:
+        __init__: Initialize the v10DetectReID object with specified number of classes, ReID dimension and input channels.
+        forward: Perform forward pass of the v10DetectReID module.
+        forward_head: Process predictions from box, classification, and ReID heads.
+
+    Examples:
+        Create a v10DetectReID head with 128-dim ReID features
+        >>> v10_detect_reid = v10DetectReID(nc=80, reid_dim=128, ch=(256, 512, 1024))
+        >>> x = [torch.randn(1, 256, 80, 80), torch.randn(1, 512, 40, 40), torch.randn(1, 1024, 20, 20)]
+        >>> outputs = v10_detect_reid(x)
+    """
+
+    def __init__(self, nc: int = 80, reid_dim: int = 128, ch: tuple = ()):
+        """Initialize the v10DetectReID object with the specified number of classes, ReID dimension and input channels.
+
+        Args:
+            nc (int): Number of classes for detection.
+            reid_dim (int): Dimension of ReID feature vectors (default: 128).
+            ch (tuple): Tuple of channel sizes from backbone feature maps.
+        """
+        super().__init__(nc, ch)
+        self.reid_dim = reid_dim
+
+        # ReID head - similar to FairMOT, use a lightweight head for appearance features
+        # We use only the P3 (finest) feature map for ReID as in FairMOT
+        c4 = max(ch[0] // 4, self.reid_dim)
+
+        # Create ReID head for the finest feature map (P3) only
+        # This follows FairMOT design where ReID uses high-resolution features
+        self.cv4 = nn.ModuleList()
+        for i, x in enumerate(ch):
+            if i == 0:  # Only P3/8 for ReID (finest resolution)
+                self.cv4.append(
+                    nn.Sequential(
+                        Conv(x, c4, 3),
+                        Conv(c4, c4, 3),
+                        nn.Conv2d(c4, self.reid_dim, 1),
+                    )
+                )
+            else:
+                self.cv4.append(None)  # No ReID head for P4 and P5
+
+        self.one2one_cv4 = copy.deepcopy(self.cv4)
+
+    @property
+    def one2many(self):
+        """Returns the one-to-many head components."""
+        return dict(box_head=self.cv2, cls_head=self.cv3, reid_head=self.cv4)
+
+    @property
+    def one2one(self):
+        """Returns the one-to-one head components."""
+        return dict(box_head=self.one2one_cv2, cls_head=self.one2one_cv3, reid_head=self.one2one_cv4)
+
+    def forward_head(
+        self,
+        x: list[torch.Tensor],
+        box_head: torch.nn.Module = None,
+        cls_head: torch.nn.Module = None,
+        reid_head: torch.nn.Module = None,
+    ) -> dict[str, torch.Tensor]:
+        """Concatenates and returns predicted bounding boxes, class probabilities, and ReID features."""
+        if box_head is None or cls_head is None:  # for fused inference
+            return dict()
+
+        bs = x[0].shape[0]  # batch size
+
+        # Box and classification predictions (all scales)
+        boxes = torch.cat([box_head[i](x[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)], dim=-1)
+        scores = torch.cat([cls_head[i](x[i]).view(bs, self.nc, -1) for i in range(self.nl)], dim=-1)
+
+        # ReID features from P3 (index 0) only
+        reid_feats = None
+        if reid_head is not None and reid_head[0] is not None:
+            reid_feats = reid_head[0](x[0])  # (bs, reid_dim, H, W)
+
+        return dict(boxes=boxes, scores=scores, reid=reid_feats, feats=x)
+
+    def _inference(self, x: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Decode predicted bounding boxes, class probabilities, and ReID features for inference.
+
+        Args:
+            x (dict[str, torch.Tensor]): Dictionary containing boxes, scores, and reid features.
+
+        Returns:
+            (torch.Tensor): Concatenated tensor of decoded bounding boxes, class probabilities, and ReID features.
+        """
+        # Get detection outputs (boxes + scores)
+        dbox = self._get_decode_boxes(x)
+        det_output = torch.cat((dbox, x["scores"].sigmoid()), 1)
+
+        # During inference, we return both detection and reid features
+        # ReID features will be used by the tracker
+        if x.get("reid") is not None and not self.training:
+            # ReID features are per-pixel, we need to associate them with detections
+            # For now, return them separately for the tracker to use
+            return det_output, x["reid"]
+
+        return det_output
+
+    def forward(
+        self, x: list[torch.Tensor]
+    ) -> dict[str, torch.Tensor] | torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Concatenates and returns predicted bounding boxes, class probabilities, and ReID features."""
+        preds = self.forward_head(x, **self.one2many)
+        if self.end2end:
+            x_detach = [xi.detach() for xi in x]
+            one2one = self.forward_head(x_detach, **self.one2one)
+            preds = {"one2many": preds, "one2one": one2one}
+
+        if self.training:
+            return preds
+
+        # Inference mode
+        y = self._inference(preds["one2one"] if self.end2end else preds)
+
+        # Handle ReID features in output
+        if isinstance(y, tuple):
+            det_output, reid_feats = y
+            if self.end2end:
+                det_output = self.postprocess(det_output.permute(0, 2, 1))
+            return (det_output, reid_feats) if not self.export else det_output
+        else:
+            if self.end2end:
+                y = self.postprocess(y.permute(0, 2, 1))
+            return y if self.export else (y, preds)

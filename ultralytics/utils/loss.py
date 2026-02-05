@@ -1236,3 +1236,246 @@ class TVPSegmentLoss(TVPDetectLoss):
         vp_loss = self.vp_criterion(preds, batch)
         cls_loss = vp_loss[0][2]
         return cls_loss, vp_loss[1]
+
+
+class ReIDLoss(nn.Module):
+    """ReID (Re-Identification) loss for multi-object tracking.
+
+    This loss combines triplet loss and ID classification loss for learning discriminative
+    appearance features for tracking. Inspired by FairMOT.
+
+    Attributes:
+        num_ids (int): Total number of identities in the dataset.
+        reid_dim (int): Dimension of ReID feature vectors.
+        margin (float): Margin for triplet loss.
+        classifier (nn.Module): Linear classifier for ID classification.
+        triplet_loss_weight (float): Weight for triplet loss component.
+        id_loss_weight (float): Weight for ID classification loss component.
+
+    Args:
+        num_ids (int): Total number of unique identities.
+        reid_dim (int): ReID feature dimension.
+        margin (float): Triplet loss margin.
+    """
+
+    def __init__(self, num_ids: int = 1000, reid_dim: int = 128, margin: float = 0.3):
+        """Initialize ReIDLoss with number of IDs, feature dimension, and margin."""
+        super().__init__()
+        self.num_ids = num_ids
+        self.reid_dim = reid_dim
+        self.margin = margin
+
+        # ID classifier for classification loss (like FairMOT)
+        self.classifier = nn.Linear(reid_dim, num_ids)
+        nn.init.normal_(self.classifier.weight, std=0.001)
+        nn.init.constant_(self.classifier.bias, 0)
+
+        # Loss weights
+        self.triplet_loss_weight = 0.1
+        self.id_loss_weight = 1.0
+
+    def forward(
+        self, reid_features: torch.Tensor, target_ids: torch.Tensor, valid_mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, dict]:
+        """Compute ReID loss from features and target IDs.
+
+        Args:
+            reid_features (torch.Tensor): ReID features of shape (N, reid_dim) where N is number of objects.
+            target_ids (torch.Tensor): Target identity labels of shape (N,).
+            valid_mask (torch.Tensor, optional): Mask indicating valid samples of shape (N,).
+
+        Returns:
+            (tuple): Total loss and dictionary of loss components.
+        """
+        if valid_mask is None:
+            valid_mask = torch.ones(len(target_ids), dtype=torch.bool, device=target_ids.device)
+
+        # Filter valid samples
+        if valid_mask.sum() == 0:
+            return torch.tensor(0.0, device=reid_features.device), {
+                "reid_loss": torch.tensor(0.0, device=reid_features.device),
+                "id_loss": torch.tensor(0.0, device=reid_features.device),
+                "triplet_loss": torch.tensor(0.0, device=reid_features.device),
+            }
+
+        valid_features = reid_features[valid_mask]
+        valid_ids = target_ids[valid_mask]
+
+        # Normalize features for better training stability
+        valid_features = F.normalize(valid_features, p=2, dim=1)
+
+        # ID classification loss
+        logits = self.classifier(valid_features)
+        valid_ids_long = valid_ids.long().clamp(0, self.num_ids - 1)
+        id_loss = F.cross_entropy(logits, valid_ids_long, reduction="mean")
+
+        # Triplet loss (online hard triplet mining)
+        triplet_loss = self.triplet_loss(valid_features, valid_ids_long)
+
+        # Total ReID loss
+        total_loss = self.id_loss_weight * id_loss + self.triplet_loss_weight * triplet_loss
+
+        return total_loss, {
+            "reid_loss": total_loss.detach(),
+            "id_loss": id_loss.detach(),
+            "triplet_loss": triplet_loss.detach(),
+        }
+
+    def triplet_loss(self, features: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """Compute online hard triplet loss.
+
+        Args:
+            features (torch.Tensor): Normalized feature vectors of shape (N, reid_dim).
+            labels (torch.Tensor): Identity labels of shape (N,).
+
+        Returns:
+            (torch.Tensor): Triplet loss value.
+        """
+        # Compute pairwise distances
+        dist_mat = torch.cdist(features, features, p=2)
+
+        # For each anchor, find hardest positive and hardest negative
+        mask_pos = labels.unsqueeze(0) == labels.unsqueeze(1)
+        mask_neg = labels.unsqueeze(0) != labels.unsqueeze(1)
+
+        # Set distances to very large value where mask is False
+        dist_ap = dist_mat.clone()
+        dist_ap[~mask_pos] = -1e9  # Very small value for max operation
+
+        dist_an = dist_mat.clone()
+        dist_an[~mask_neg] = 1e9  # Very large value for min operation
+
+        # Get hardest positive and negative for each sample
+        hardest_positive, _ = dist_ap.max(dim=1)
+        hardest_negative, _ = dist_an.min(dim=1)
+
+        # Compute triplet loss with margin
+        triplet_loss = F.relu(hardest_positive - hardest_negative + self.margin)
+
+        # Only consider valid triplets (where we found both positive and negative)
+        valid_triplets = (mask_pos.sum(dim=1) > 1) & (mask_neg.sum(dim=1) > 0)
+
+        if valid_triplets.sum() > 0:
+            return triplet_loss[valid_triplets].mean()
+        else:
+            return torch.tensor(0.0, device=features.device)
+
+
+class E2EReIDLoss:
+    """Criterion class for computing training losses for end-to-end detection with ReID.
+
+    This loss extends E2ELoss to include ReID loss for multi-object tracking applications.
+
+    Args:
+        model: The detection model with ReID head.
+        num_ids (int): Total number of unique identities in dataset.
+        reid_dim (int): ReID feature dimension.
+    """
+
+    def __init__(self, model, num_ids: int = 1000, reid_dim: int = 128, loss_fn=v8DetectionLoss):
+        """Initialize E2EReIDLoss with detection and ReID losses."""
+        self.one2many = loss_fn(model, tal_topk=10)
+        self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1)
+        self.reid_loss = ReIDLoss(num_ids=num_ids, reid_dim=reid_dim)
+
+        self.updates = 0
+        self.total = 1.0
+
+        # init gain
+        self.o2m = 0.8
+        self.o2o = self.total - self.o2m
+        self.o2m_copy = self.o2m
+
+        # final gain
+        self.final_o2m = 0.1
+
+        # ReID loss weight
+        self.reid_weight = 0.5
+
+    def __call__(self, preds: Any, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Calculate the sum of detection and ReID losses.
+
+        Args:
+            preds: Model predictions containing one2many, one2one, and reid outputs.
+            batch: Batch data containing images, boxes, classes, and IDs.
+
+        Returns:
+            (tuple): Total loss and detached loss components.
+        """
+        preds = self.one2many.parse_output(preds)
+        one2many, one2one = preds["one2many"], preds["one2one"]
+
+        # Detection losses
+        loss_one2many = self.one2many.loss(one2many, batch)
+        loss_one2one = self.one2one.loss(one2one, batch)
+
+        detection_loss = loss_one2many[0] * self.o2m + loss_one2one[0] * self.o2o
+
+        # ReID loss
+        reid_loss_total = torch.tensor(0.0, device=detection_loss.device)
+
+        # Check if ReID features are available
+        if "reid" in one2many and one2many["reid"] is not None and "ids" in batch:
+            reid_feats = one2many["reid"]  # (bs, reid_dim, H, W)
+            target_boxes = batch["bboxes"]  # (N, 4) normalized xywh
+            target_ids = batch.get("ids", None)  # (N, 1)
+            batch_idx = batch["batch_idx"]  # (N,)
+
+            if target_ids is not None and len(target_ids) > 0:
+                # Extract ReID features at box locations
+                bs = reid_feats.shape[0]
+                reid_dim = reid_feats.shape[1]
+                h, w = reid_feats.shape[2], reid_feats.shape[3]
+
+                # Collect features for each target box
+                all_reid_features = []
+                all_target_ids = []
+
+                for b in range(bs):
+                    # Get boxes for this batch item
+                    mask = batch_idx == b
+                    if mask.sum() == 0:
+                        continue
+
+                    boxes = target_boxes[mask]  # (M, 4) normalized xywh
+                    ids = target_ids[mask].squeeze(-1)  # (M,)
+
+                    # Convert normalized xywh to pixel coordinates
+                    boxes_xyxy = xywh2xyxy(boxes)
+                    boxes_xyxy[:, [0, 2]] *= w
+                    boxes_xyxy[:, [1, 3]] *= h
+
+                    # Extract features at box centers
+                    centers_x = ((boxes_xyxy[:, 0] + boxes_xyxy[:, 2]) / 2).long().clamp(0, w - 1)
+                    centers_y = ((boxes_xyxy[:, 1] + boxes_xyxy[:, 3]) / 2).long().clamp(0, h - 1)
+
+                    # Get ReID features at centers
+                    box_reid_feats = reid_feats[b, :, centers_y, centers_x].T  # (M, reid_dim)
+
+                    all_reid_features.append(box_reid_feats)
+                    all_target_ids.append(ids)
+
+                if len(all_reid_features) > 0:
+                    all_reid_features = torch.cat(all_reid_features, dim=0)
+                    all_target_ids = torch.cat(all_target_ids, dim=0)
+
+                    # Compute ReID loss
+                    reid_loss_total, reid_components = self.reid_loss(all_reid_features, all_target_ids)
+
+        # Total loss
+        total_loss = detection_loss + self.reid_weight * reid_loss_total
+
+        # Prepare loss dict for logging
+        loss_items = torch.cat((loss_one2one[1], reid_loss_total.detach().unsqueeze(0)))
+
+        return total_loss, loss_items
+
+    def update(self) -> None:
+        """Update the weights for one-to-many and one-to-one losses based on the decay schedule."""
+        self.updates += 1
+        self.o2m = self.decay(self.updates)
+        self.o2o = max(self.total - self.o2m, 0)
+
+    def decay(self, x) -> float:
+        """Calculate the decayed weight for one-to-many loss based on the current update step."""
+        return max(1 - x / max(self.one2one.hyp.epochs - 1, 1), 0) * (self.o2m_copy - self.final_o2m) + self.final_o2m

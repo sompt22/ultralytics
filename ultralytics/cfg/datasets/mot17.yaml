@@ -1,0 +1,51 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
+# MOT17 Multi-Object Tracking dataset
+# Dataset format: https://motchallenge.net/
+# Download from: https://motchallenge.net/data/MOT17/
+
+# Dataset structure:
+# MOT17/
+#   train/
+#     MOT17-02-DPM/
+#       img1/
+#         000001.jpg
+#         000002.jpg
+#         ...
+#       gt/
+#         gt.txt
+#       seqinfo.ini
+#     MOT17-04-DPM/
+#       ...
+#   test/
+#     MOT17-01-DPM/
+#       ...
+
+# Train/val/test sets as 1) directory: path/images/, 2) file: path/images.txt, or 3) list: [path1/images/, path2/images/]
+path: ../datasets/MOT17  # dataset root dir
+train: train  # train images (relative to 'path')
+val: train  # val images (use same as train, split handled by dataset)
+test: test  # test images
+
+# Dataset type
+type: mot17
+
+# Classes
+names:
+  0: person
+
+# Number of classes
+nc: 1
+
+# ReID settings
+reid_dim: 128  # ReID feature dimension
+
+# Download script/URL (optional)
+download: |
+  # Download MOT17 dataset
+  # Instructions:
+  # 1. Register at https://motchallenge.net/
+  # 2. Download MOT17 dataset
+  # 3. Extract to ../datasets/MOT17
+  echo "Please download MOT17 dataset from https://motchallenge.net/data/MOT17/"
+  echo "Extract to: ../datasets/MOT17"
