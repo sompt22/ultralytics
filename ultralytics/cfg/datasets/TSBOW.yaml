@@ -1,0 +1,36 @@
+# TSBOW Dataset - Traffic Surveillance Benchmark for Occluded vehicles under various Weather conditions
+# Paper/Dataset: https://github.com/SKKUAutoLab/TSBOW
+# HuggingFace: https://huggingface.co/datasets/SKKUAutoLab/TSBOW (access required)
+#
+# Dataset stats:
+#   - 198 videos, 32+ hours of real-world CCTV footage
+#   - 48,000+ manually annotated frames, 3.2M semi-labeled frames
+#   - 1.1M manually annotated instances
+#   - 8 traffic participant classes
+#   - Weather: sunny/cloudy, haze, rain, snow
+#   - Location: South Korea urban areas (daytime)
+#
+# Download:
+#   pip install huggingface_hub
+#   python utils/download_TSBOW.py --repo_id TSBOW --output_dir /path/to/TSBOW --type annotations
+#
+# NOTE: Verify class names against the `classes.txt` file after downloading the dataset.
+#       The order below must match the class indices in your label .txt files.
+
+path: /path/to/TSBOW  # dataset root dir — UPDATE THIS before training
+train: train/images
+val: val/images
+test: test_public/images
+
+# Classes (8 traffic participant categories)
+# Source: "eight traffic participant classes from large vehicles to micromobility devices and pedestrians"
+# Verify with: cat /path/to/TSBOW/classes.txt
+names:
+  0: car
+  1: truck
+  2: bus
+  3: motorcycle
+  4: bicycle
+  5: kickboard
+  6: pedestrian
+  7: others
